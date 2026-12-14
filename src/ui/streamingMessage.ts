@@ -1,15 +1,14 @@
-import { EmbedBuilder, type Message, type SendableChannels } from 'discord.js';
+import { EmbedBuilder, type Message, type MessageEditOptions, type SendableChannels } from 'discord.js';
 import type { UsageDelta } from '../claude/types.js';
 
+/** Discord message.content 최대 길이. */
+export const CONTENT_LIMIT = 2000;
 const EMBED_DESC_LIMIT = 4096;
 const FLUSH_DEBOUNCE_MS = 350;
 const THINKING_TAIL_LINES = 3;
 const THINKING_LINE_MAX_CHARS = 120;
-
-interface ChunkSlot {
-  msg: Message | null;
-  text: string;
-}
+const FENCE_RE = /^\s*```(\S*)\s*$/;
+const FENCE_CLOSE = '```';
 
 export interface StreamingMessageOptions {
   title?: string;
@@ -20,12 +19,17 @@ export interface StreamingMessageOptions {
 }
 
 /**
- * Maintains one or more Discord messages whose embed description is
- * appended to incrementally. Splits on the 4096-char limit and reopens
- * fenced code blocks when crossing message boundaries.
+ * Streams Claude's reply as plain message content (not embed) so that
+ * Discord mobile offers "Copy Text". Long replies are split into several
+ * 2000-char messages by `splitForDiscord`. Status (model, thinking tail,
+ * tool, usage) lives in a small embed attached to the last message only,
+ * so copying the text yields just the reply body.
  */
 export class StreamingMessage {
-  private slots: ChunkSlot[] = [{ msg: null, text: '' }];
+  private text = '';
+  private msgs: Message[] = [];
+  /** 메시지별 마지막으로 보낸 payload — 변경 없는 메시지는 edit을 건너뛴다. */
+  private sent: string[] = [];
   private thinking = '';
   private toolName: string | null = null;
   private usage: UsageDelta | null = null;
@@ -43,19 +47,7 @@ export class StreamingMessage {
 
   appendText(s: string): void {
     if (s.length === 0) return;
-    let remaining = s;
-    while (remaining.length > 0) {
-      const last = this.slots[this.slots.length - 1]!;
-      const space = EMBED_DESC_LIMIT - last.text.length;
-      if (space <= 0) {
-        const carry = openFenceCarry(last.text);
-        this.slots.push({ msg: null, text: carry });
-        continue;
-      }
-      const take = remaining.slice(0, space);
-      last.text += take;
-      remaining = remaining.slice(space);
-    }
+    this.text += s;
     this.scheduleFlush();
   }
 
@@ -101,44 +93,108 @@ export class StreamingMessage {
     if (this.flushing) return;
     this.flushing = true;
     try {
-      for (let i = 0; i < this.slots.length; i++) {
-        const slot = this.slots[i]!;
-        const isLast = i === this.slots.length - 1;
-        const embed = this.buildEmbed(slot.text, isLast);
-        if (slot.msg) {
-          await slot.msg.edit({ embeds: [embed] });
-        } else if (slot.text.length > 0 || isLast) {
-          slot.msg = await this.channel.send({ embeds: [embed] });
-          if (i === 0) this.opts.onFirstMessage?.(slot.msg);
+      const chunks = splitForDiscord(this.text);
+      if (chunks.length === 0) chunks.push('');
+      for (let i = 0; i < chunks.length; i++) {
+        const isLast = i === chunks.length - 1;
+        const payload: MessageEditOptions = {
+          content: chunks[i]!,
+          embeds: isLast ? [this.buildStatusEmbed(chunks[i]!.length === 0)] : [],
+          // 응답 본문에 @everyone·<@id>가 있어도 실제 멘션이 울리지 않게 한다.
+          allowedMentions: { parse: [] },
+        };
+        const key = JSON.stringify({ c: payload.content, e: (payload.embeds as EmbedBuilder[]).map((e) => e.toJSON()) });
+        const existing = this.msgs[i];
+        if (existing) {
+          if (this.sent[i] === key) continue;
+          await existing.edit(payload);
+        } else {
+          const { content, embeds, allowedMentions } = payload;
+          this.msgs[i] = await this.channel.send({ content: content ?? '', embeds: embeds as EmbedBuilder[], allowedMentions });
+          if (i === 0) this.opts.onFirstMessage?.(this.msgs[i]!);
         }
+        this.sent[i] = key;
+      }
+      // 분할 결과가 줄어든 경우(드묾) 남는 메시지를 지운다.
+      while (this.msgs.length > chunks.length) {
+        const extra = this.msgs.pop()!;
+        this.sent.pop();
+        await extra.delete().catch(() => {});
       }
     } finally {
       this.flushing = false;
     }
   }
 
-  private buildEmbed(text: string, isLast: boolean): EmbedBuilder {
-    const description = this.buildDescription(text, isLast);
-    const e = new EmbedBuilder()
-      .setColor(this.opts.color ?? 0x5865f2)
-      .setDescription(description);
+  private buildStatusEmbed(bodyEmpty: boolean): EmbedBuilder {
+    const e = new EmbedBuilder().setColor(this.opts.color ?? 0x5865f2);
     if (this.opts.title) e.setTitle(this.opts.title);
-    if (isLast) {
-      const footer = buildFooter(this.toolName, this.usage, this.finalized);
-      if (footer) e.setFooter({ text: footer });
-    }
+    const description = this.buildStatusDescription(bodyEmpty);
+    if (description) e.setDescription(description);
+    const footer = buildFooter(this.toolName, this.usage, this.finalized);
+    if (footer) e.setFooter({ text: footer });
     return e;
   }
 
-  private buildDescription(text: string, isLast: boolean): string {
-    const base = text.length === 0 ? '⏳ 응답 대기 중…' : text;
-    if (!isLast || this.thinking.length === 0) return base;
-    const tail = tailThinkingLines(this.thinking);
-    if (tail.length === 0) return base;
-    const thinkingBlock = `\n\n> thinking\n\`\`\`\n${tail}\n\`\`\``;
-    if (base.length + thinkingBlock.length > EMBED_DESC_LIMIT) return base.slice(0, EMBED_DESC_LIMIT);
-    return base + thinkingBlock;
+  private buildStatusDescription(bodyEmpty: boolean): string {
+    const parts: string[] = [];
+    if (bodyEmpty && !this.finalized) parts.push('⏳ 응답 대기 중…');
+    const tail = this.thinking.length > 0 ? tailThinkingLines(this.thinking) : '';
+    if (tail.length > 0) parts.push(`> thinking\n\`\`\`\n${tail}\n\`\`\``);
+    return parts.join('\n\n').slice(0, EMBED_DESC_LIMIT);
   }
+}
+
+/**
+ * Splits `text` into chunks of at most `limit` chars for Discord content.
+ * - Splits only at line boundaries, so table rows and list items stay whole.
+ * - A fenced code block cut by a split is closed at the end of the chunk and
+ *   re-opened (with its language tag) at the start of the next one.
+ * - A single line longer than a chunk is hard-split as a last resort.
+ * The final chunk is left as-is (an open fence there is still streaming).
+ */
+export function splitForDiscord(text: string, limit = CONTENT_LIMIT): string[] {
+  if (text.length === 0) return [];
+  const chunks: string[] = [];
+  const lines = text.split('\n');
+  let cur = '';
+  let hasBody = false;
+  let fence: string | null = null; // 현재 열려 있는 펜스의 여는 줄 (예: '```ts')
+
+  const closing = (): string => (fence === null ? '' : (cur.endsWith('\n') ? '' : '\n') + FENCE_CLOSE);
+  const flush = (): void => {
+    chunks.push(cur + closing());
+    cur = fence === null ? '' : fence + '\n';
+    hasBody = false;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i]! + (i < lines.length - 1 ? '\n' : '');
+    const m = FENCE_RE.exec(lines[i]!);
+    const fenceAfter: string | null = m ? (fence === null ? '```' + (m[1] ?? '') : null) : fence;
+    // 줄을 넣은 뒤 펜스가 열려 있으면 닫는 펜스 자리를 남겨 둔다.
+    const reserve = fenceAfter === null ? 0 : FENCE_CLOSE.length + 1;
+
+    while (cur.length + line.length + reserve > limit) {
+      if (hasBody) {
+        flush();
+        continue;
+      }
+      // 빈 청크에도 안 들어가는 긴 줄 — 강제로 자른다.
+      let space = limit - cur.length - (fence === null ? 0 : FENCE_CLOSE.length + 1);
+      const code = line.charCodeAt(space - 1);
+      if (code >= 0xd800 && code <= 0xdbff) space -= 1; // 서로게이트 쌍을 가르지 않는다
+      cur += line.slice(0, space);
+      line = line.slice(space);
+      hasBody = true;
+      flush();
+    }
+    cur += line;
+    hasBody = true;
+    fence = fenceAfter;
+  }
+  if (hasBody) chunks.push(cur);
+  return chunks;
 }
 
 export function tailThinkingLines(text: string): string {
