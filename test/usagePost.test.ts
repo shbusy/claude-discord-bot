@@ -2,6 +2,12 @@ import { describe, expect, it, vi } from 'vitest';
 import { ChannelType } from 'discord.js';
 import { postUsageUpdate } from '../src/bot/events/messageCreate.js';
 import { PRIMARY_USAGE_CHANNEL_NAME } from '../src/bot/channelNames.js';
+import { clearStoredLimits } from '../src/usage/rateLimitStore.js';
+
+const usageMock = vi.hoisted(() => ({ fiveHour: 5 }));
+vi.mock('../src/usage/anthropicUsageApi.js', () => ({
+  getAnthropicUsage: async () => ({ fiveHour: usageMock.fiveHour, fiveHourResetAt: new Date(Date.now() + 3600_000) }),
+}));
 
 describe('usage update posting', () => {
   it('posts session usage and rate-limit info to #a4d-usage', async () => {
@@ -17,6 +23,14 @@ describe('usage update posting', () => {
       },
     };
 
+    clearStoredLimits();
+    // 첫 호출은 버킷 기준만 잡고 알림하지 않는다
+    usageMock.fiveHour = 5;
+    await postUsageUpdate(channel as never, { inputTokens: 0, outputTokens: 0 }, undefined);
+    expect(send).not.toHaveBeenCalled();
+
+    // 5시간 사용량이 새 10% 구간을 넘으면 알림한다
+    usageMock.fiveHour = 25;
     await postUsageUpdate(channel as never, {
       inputTokens: 10,
       outputTokens: 5,
@@ -38,7 +52,7 @@ describe('usage update posting', () => {
       expect.objectContaining({ name: 'Input', value: '10' }),
       expect.objectContaining({ name: 'Output', value: '5' }),
       expect.objectContaining({ name: 'Cost', value: '$0.0100' }),
-      expect.objectContaining({ name: 'Rate limit', value: expect.stringContaining('limited') }),
+      expect.objectContaining({ name: '5시간 사용량', value: expect.stringContaining('25%') }),
     ]));
   });
 });

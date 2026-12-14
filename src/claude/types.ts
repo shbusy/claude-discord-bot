@@ -98,9 +98,10 @@ export interface RateLimitEvent {
     status: string;
     resetsAt: number;
     rateLimitType: string;
-    utilization: number;
+    utilization?: number;
     isUsingOverage: boolean;
     surpassedThreshold?: number;
+    unifiedWindows?: Record<string, { utilization: number; resetsAt: number }>;
   };
   session_id: string;
 }

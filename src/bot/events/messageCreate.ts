@@ -211,14 +211,12 @@ export async function postUsageUpdate(channel: TextChannel, usage: UsageDelta, r
     });
   }
 
-  // 알림 조건: 5시간 사용량이 10% 구간을 새로 넘었거나, 긴급 상태(경고/차단)일 때만
+  // 알림 조건: 5시간 사용량이 10% 구간을 새로 넘었을 때만 (7일 경고 상태는 알림 트리거로 쓰지 않는다)
+  if (!shouldNotifyBucket('five_hour')) return;
+
   const hasUrgentLimit = limits.some(
     (l) => l.status === 'rejected' || l.status === 'allowed_warning',
   );
-  const crossedBucket = shouldNotifyBucket('five_hour');
-
-  // 아무 조건도 해당 없으면 조용히 스킵
-  if (!crossedBucket && !hasUrgentLimit) return;
 
   const usageChannel = channel.guild.channels.cache.find(
     (ch) => ch.type === ChannelType.GuildText && USAGE_CHANNEL_NAMES.includes(ch.name),
