@@ -33,11 +33,6 @@ async function onMessage(msg: Message, ctx: AppContext): Promise<void> {
   if (!mentioned && 'name' in msg.channel && USAGE_CHANNEL_NAMES.includes(msg.channel.name ?? '')) return;
   if (ctx.pluginRegistry && await ctx.pluginRegistry.runUserMessageHooks(msg, ctx)) return;
 
-  if (ctx.sessions.hasActiveRunner(msg.channelId)) {
-    await msg.reply('이전 응답이 아직 진행 중입니다. `/cdb stop` 후 재시도하세요.');
-    return;
-  }
-
   const prompt = await buildPrompt(msg, ctx);
   if (prompt.length === 0) {
     await msg.reply('프롬프트를 입력해주세요.');
@@ -69,7 +64,11 @@ async function onMessage(msg: Message, ctx: AppContext): Promise<void> {
   let lastRateLimit: unknown = null;
   const permState: PermissionState = { lastMsg: null };
 
-  await ctx.sessions.send(msg.channelId, prompt, {
+  // 진행 중인 턴이 있으면 거절하지 않고 대기열에 넣는다. 앞 턴이 끝나면 자동으로 전달된다.
+  const queued = ctx.sessions.hasActiveRunner(msg.channelId);
+  if (queued) await msg.react('⏳').catch(() => {});
+
+  const ran = await ctx.sessions.send(msg.channelId, prompt, {
     onText: (delta) => stream.appendText(delta),
     onThinking: (delta) => stream.appendThinking(delta),
     onToolUse: (b) => {
@@ -96,7 +95,10 @@ async function onMessage(msg: Message, ctx: AppContext): Promise<void> {
       }
       if (b.isError) stream.setTool('tool error');
     },
-    onTurnStart: (info) => tracker.setTurnStart(info),
+    onTurnStart: (info) => {
+      tracker.setTurnStart(info);
+      if (queued) void removeOwnReaction(msg, '⏳');
+    },
     onUsage: (u) => {
       stream.setUsage(u);
       tracker.record(u);
@@ -136,6 +138,17 @@ async function onMessage(msg: Message, ctx: AppContext): Promise<void> {
     onPermission: (req) => showPermissionPrompt(msg.channel as SendableChannels, req, ctx.config.allowedUserIds, { state: permState }),
     onAskUserQuestion: (req) => showAskUserQuestion(msg.channel as SendableChannels, req, ctx.config.allowedUserIds),
   });
+
+  // /cdb stop으로 대기 중에 취소된 메시지
+  if (!ran) {
+    await removeOwnReaction(msg, '⏳');
+    await msg.react('🚫').catch(() => {});
+  }
+}
+
+async function removeOwnReaction(msg: Message, emoji: string): Promise<void> {
+  const reaction = msg.reactions.cache.get(emoji);
+  if (reaction) await reaction.users.remove(msg.client.user.id).catch(() => {});
 }
 
 function stripMention(content: string, botId: string): string {

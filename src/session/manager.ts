@@ -25,6 +25,14 @@ export interface ChannelSession {
    * events are routed through here instead of being bound to the first caller.
    */
   activeTurn: ActiveTurn | null;
+  /** /cdb stop 시 증가한다. 증가 전에 대기열에 들어간 메시지는 실행하지 않고 버린다. */
+  cancelGen: number;
+}
+
+/** stop 결과 — 진행 중 턴 중단 여부와 버린 대기 메시지 수. */
+export interface StopResult {
+  interrupted: boolean;
+  dropped: number;
 }
 
 interface ActiveTurn {
@@ -111,6 +119,11 @@ export class SessionManager {
     return s?.runner?.isBusy === true || s?.activeTurn != null;
   }
 
+  /** Number of messages waiting behind the in-flight turn. */
+  queuedCount(channelId: string): number {
+    return this.sessions.get(channelId)?.queue.size ?? 0;
+  }
+
   /**
    * Restore a session mapping from a channel's topic metadata.
    * Does NOT spawn a runner — that happens lazily on first message.
@@ -129,6 +142,7 @@ export class SessionManager {
       meta,
       idleTimer: null,
       activeTurn: null,
+      cancelGen: 0,
     });
     this.deps.log.info({ channelId, sessionId: meta.sessionId }, '토픽에서 세션 복원');
     return true;
@@ -146,6 +160,9 @@ export class SessionManager {
     if (existing?.runner?.isBusy) {
       throw new Error('이미 활성 세션이 있습니다. /cdb stop 후 재시도하세요.');
     }
+    // 이전 세션 객체에 묶인 대기 메시지는 새 세션에서 실행되지 않으므로 버린다.
+    // 러너를 닫으면 바로 다음 대기 작업이 시작되므로 닫기 전에 증가시킨다.
+    if (existing) existing.cancelGen++;
     // 새 세션은 새 프로세스로 시작한다. 살아 있는 이전 프로세스는 정리.
     if (existing?.runner?.isAlive) {
       await existing.runner.close();
@@ -166,6 +183,7 @@ export class SessionManager {
       meta,
       idleTimer: null,
       activeTurn: null,
+      cancelGen: existing?.cancelGen ?? 0,
     };
     this.sessions.set(channelId, session);
     return session;
@@ -180,6 +198,9 @@ export class SessionManager {
     opts?: { cwd?: string; model?: string; permissionMode?: string },
   ): Promise<ChannelSession> {
     const existing = this.sessions.get(channelId);
+    // 이전 세션 객체에 묶인 대기 메시지는 새 세션에서 실행되지 않으므로 버린다.
+    // 러너를 닫으면 바로 다음 대기 작업이 시작되므로 닫기 전에 증가시킨다.
+    if (existing) existing.cancelGen++;
     if (existing?.runner?.isAlive) {
       await existing.runner.close();
     }
@@ -199,6 +220,7 @@ export class SessionManager {
       meta,
       idleTimer: null,
       activeTurn: null,
+      cancelGen: existing?.cancelGen ?? 0,
     };
     this.sessions.set(channelId, session);
     return session;
@@ -206,24 +228,34 @@ export class SessionManager {
 
   /**
    * Send a prompt to the channel's session. Spawns a runner if needed.
-   * Returns event listeners for the caller to wire up UI.
+   * If a turn is in flight, the prompt waits in the channel queue and runs
+   * after it (like Claude Code's queued input).
+   * Resolves `false` when the queued prompt was dropped by `stop()` before it ran.
    */
   async send(
     channelId: string,
     prompt: string,
     callbacks: SendCallbacks,
-  ): Promise<void> {
+  ): Promise<boolean> {
     let session = this.sessions.get(channelId);
     if (!session) {
       session = await this.createSession(channelId, {});
     }
 
     const s = session;
+    const gen = s.cancelGen;
+    let ran = false;
     // 큐 작업은 턴이 끝날 때 완료된다. 동시에 들어온 메시지가 진행 중인 턴의
     // 콜백을 덮어쓰지 않도록 직렬화하는 역할이다.
     await s.queue.add(
       () =>
         new Promise<void>((resolve, reject) => {
+          // 대기 중에 /cdb stop이 들어왔으면 실행하지 않는다.
+          if (s.cancelGen !== gen) {
+            resolve();
+            return;
+          }
+          ran = true;
           this.clearIdleTimer(channelId);
           const prevActiveAt = s.meta.lastActiveAt;
           s.meta.lastActiveAt = Date.now();
@@ -253,16 +285,20 @@ export class SessionManager {
           });
         }),
     );
+    return ran;
   }
 
   /**
-   * Interrupt the in-flight turn. The process stays alive so the next message
-   * continues the same conversation with a warm cache.
+   * Interrupt the in-flight turn and drop queued messages. The process stays
+   * alive so the next message continues the same conversation with a warm cache.
    */
-  async stop(channelId: string): Promise<boolean> {
+  async stop(channelId: string): Promise<StopResult> {
     const session = this.sessions.get(channelId);
-    if (!session?.runner) return false;
-    return session.runner.interrupt();
+    if (!session) return { interrupted: false, dropped: 0 };
+    const dropped = session.queue.size;
+    session.cancelGen++;
+    const interrupted = session.runner ? await session.runner.interrupt() : false;
+    return { interrupted, dropped };
   }
 
   /**
@@ -283,6 +319,7 @@ export class SessionManager {
   async close(channelId: string): Promise<boolean> {
     const session = this.sessions.get(channelId);
     if (!session) return false;
+    session.cancelGen++;
     await session.runner?.close();
     this.clearIdleTimer(channelId);
     this.sessions.delete(channelId);

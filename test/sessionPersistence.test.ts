@@ -142,13 +142,72 @@ describe('SessionManager persistent runner', () => {
     await tick();
     expect(sessions.hasActiveRunner('ch')).toBe(true);
 
-    await expect(sessions.stop('ch')).resolves.toBe(true);
+    await expect(sessions.stop('ch')).resolves.toEqual({ interrupted: true, dropped: 0 });
     await p;
 
     const runner = FakeRunner.instances[0]!;
     expect(runner.isAlive).toBe(true);
     expect(cb.ended).toBe(1);
-    await expect(sessions.stop('ch')).resolves.toBe(false);
+    await expect(sessions.stop('ch')).resolves.toEqual({ interrupted: false, dropped: 0 });
+  });
+
+  it('queues a message sent during a turn and delivers it after the turn ends', async () => {
+    const sessions = new SessionManager({ config: makeConfig(), log });
+    const first = callbacks();
+    const second = callbacks();
+    const p1 = sessions.send('ch', 'one', first);
+    await tick();
+    const p2 = sessions.send('ch', 'two', second);
+    await tick();
+
+    const runner = FakeRunner.instances[0]!;
+    expect(sessions.queuedCount('ch')).toBe(1);
+    expect(runner.sent).toEqual(['one']);
+    expect(second.starts).toHaveLength(0);
+
+    runner.finishTurn();
+    await expect(p1).resolves.toBe(true);
+    await tick();
+    expect(runner.sent).toEqual(['one', 'two']);
+    runner.emit('text', 'b');
+    runner.finishTurn();
+    await expect(p2).resolves.toBe(true);
+    expect(second.texts).toEqual(['b']);
+    expect(first.texts).toEqual([]);
+  });
+
+  it('stop drops queued messages without running them', async () => {
+    const sessions = new SessionManager({ config: makeConfig(), log });
+    const p1 = sessions.send('ch', 'one', callbacks());
+    await tick();
+    const queued = callbacks();
+    const p2 = sessions.send('ch', 'two', queued);
+    await tick();
+
+    await expect(sessions.stop('ch')).resolves.toEqual({ interrupted: true, dropped: 1 });
+    await expect(p1).resolves.toBe(true);
+    await expect(p2).resolves.toBe(false);
+    expect(FakeRunner.instances[0]!.sent).toEqual(['one']);
+    expect(queued.starts).toHaveLength(0);
+
+    // 취소 이후 새 메시지는 정상 실행
+    const p3 = sessions.send('ch', 'three', callbacks());
+    await tick();
+    FakeRunner.instances[0]!.finishTurn();
+    await expect(p3).resolves.toBe(true);
+  });
+
+  it('drops queued messages when the session is replaced by resume', async () => {
+    const sessions = new SessionManager({ config: makeConfig(), log });
+    const p1 = sessions.send('ch', 'one', callbacks());
+    await tick();
+    const p2 = sessions.send('ch', 'two', callbacks());
+    await tick();
+
+    await sessions.resumeSession('ch', 'other-sess');
+    await expect(p1).resolves.toBe(true);
+    await expect(p2).resolves.toBe(false);
+    expect(FakeRunner.instances).toHaveLength(1);
   });
 
   it('closes the process after the idle timeout', async () => {
