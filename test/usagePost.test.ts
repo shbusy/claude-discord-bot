@@ -2,11 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { ChannelType } from 'discord.js';
 import { postUsageUpdate } from '../src/bot/events/messageCreate.js';
 import { PRIMARY_USAGE_CHANNEL_NAME } from '../src/bot/channelNames.js';
-import { clearStoredLimits } from '../src/usage/rateLimitStore.js';
+import { clearNotifiedBuckets, clearStoredLimits, recordRateLimit } from '../src/usage/rateLimitStore.js';
 
-const usageMock = vi.hoisted(() => ({ fiveHour: 5 }));
+const usageMock = vi.hoisted(() => ({ fiveHour: 5, fail: false }));
 vi.mock('../src/usage/anthropicUsageApi.js', () => ({
-  getAnthropicUsage: async () => ({ fiveHour: usageMock.fiveHour, fiveHourResetAt: new Date(Date.now() + 3600_000) }),
+  getAnthropicUsage: async () => usageMock.fail ? null : ({ fiveHour: usageMock.fiveHour, fiveHourResetAt: new Date(Date.now() + 3600_000) }),
 }));
 
 describe('usage update posting', () => {
@@ -54,5 +54,36 @@ describe('usage update posting', () => {
       expect.objectContaining({ name: 'Cost', value: '$0.0100' }),
       expect.objectContaining({ name: '5시간 사용량', value: expect.stringContaining('25%') }),
     ]));
+  });
+
+  it('falls back to unifiedWindows usage bar when the usage API fails', async () => {
+    const send = vi.fn();
+    const channel = {
+      id: 'session-channel',
+      guild: { channels: { cache: [{ type: ChannelType.GuildText, name: PRIMARY_USAGE_CHANNEL_NAME, send }] } },
+    };
+    clearStoredLimits();
+    clearNotifiedBuckets();
+    usageMock.fail = true;
+    const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+    const event = (u: number) => ({
+      status: 'allowed',
+      resetsAt,
+      rateLimitType: 'five_hour',
+      unifiedWindows: { five_hour: { utilization: u, resetsAt }, seven_day: { utilization: 0.39, resetsAt: resetsAt + 86400 } },
+    });
+
+    recordRateLimit(event(0.48));
+    await postUsageUpdate(channel as never, { inputTokens: 0, outputTokens: 0 }, event(0.48));
+    expect(send).not.toHaveBeenCalled();
+
+    recordRateLimit(event(0.58));
+    await postUsageUpdate(channel as never, { inputTokens: 1, outputTokens: 2 }, event(0.58));
+    const embed = send.mock.calls[0]![0].embeds[0].toJSON();
+    expect(embed.fields).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: '5시간 사용량', value: expect.stringContaining('58%') }),
+    ]));
+    expect(embed.fields.some((f: { name: string }) => f.name === 'Rate limit')).toBe(false);
+    usageMock.fail = false;
   });
 });

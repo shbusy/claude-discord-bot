@@ -224,8 +224,8 @@ export async function postUsageUpdate(channel: TextChannel, usage: UsageDelta, r
   // Anthropic OAuth Usage API에서 실제 5시간 사용량 가져오기
   const anthropicUsage = await getAnthropicUsage();
 
-  const fiveHourPct = anthropicUsage?.fiveHour ?? null;
-  const fiveHourResetAt = anthropicUsage?.fiveHourResetAt ?? null;
+  let fiveHourPct = anthropicUsage?.fiveHour ?? null;
+  let fiveHourResetAt = anthropicUsage?.fiveHourResetAt ?? null;
 
   // API에서 가져온 실제 utilization으로 bucket 판단 (0-100% → 0.0-1.0)
   if (fiveHourPct !== null) {
@@ -235,6 +235,13 @@ export async function postUsageUpdate(channel: TextChannel, usage: UsageDelta, r
       utilization: fiveHourPct / 100,
       resetsAt: fiveHourResetAt ? fiveHourResetAt.getTime() / 1000 : undefined,
     });
+  } else {
+    // API 실패(토큰 만료·401 등) 시 CLI rate_limit_event(unifiedWindows)에서 받은 값을 쓴다
+    const stored = limits.find((l) => l.rateLimitType === 'five_hour');
+    if (stored) {
+      fiveHourPct = Math.round(stored.utilization * 100);
+      fiveHourResetAt = stored.resetsAt != null ? new Date(stored.resetsAt * 1000) : null;
+    }
   }
 
   // 알림 조건: 5시간 사용량이 10% 구간을 새로 넘었을 때만 (7일 경고 상태는 알림 트리거로 쓰지 않는다)
@@ -275,7 +282,7 @@ export async function postUsageUpdate(channel: TextChannel, usage: UsageDelta, r
 
   if (hasUrgentLimit && limits.length > 0) {
     embed.addFields({ name: '⚠️ 한도', value: formatLimitsBlock(limits) });
-  } else if (rateLimit && !fiveHourPct) {
+  } else if (rateLimit && fiveHourPct === null) {
     embed.addFields({ name: 'Rate limit', value: formatRateLimit(rateLimit) || 'unknown' });
   }
 
