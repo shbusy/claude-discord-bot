@@ -90,6 +90,14 @@ export interface ResultEvent {
     cache_creation_input_tokens?: number;
     cache_read_input_tokens?: number;
   };
+  /** User messages this result answered (CLI `user_message_uuids`). Absent on older CLIs. */
+  user_message_uuids?: string[];
+  /**
+   * False when messages sent to this process are still waiting for their own
+   * result (e.g. a message injected mid-turn that runs as a follow-up turn).
+   * The turn shown in Discord should stay open until a `turnComplete` result.
+   */
+  turnComplete?: boolean;
 }
 
 export interface RateLimitEvent {

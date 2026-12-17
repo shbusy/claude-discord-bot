@@ -281,4 +281,76 @@ describe('ClaudeRunner', () => {
     expect(usage.map((u) => u.costUsd?.toFixed(2))).toEqual(['0.02', '0.03']);
     expect(ends.map((c) => c?.toFixed(2))).toEqual(['0.02', '0.00', '0.03']);
   });
+
+  describe('turns with injected messages', () => {
+    const result = (uuids?: string[], subtype = 'success') => ({
+      type: 'result',
+      subtype,
+      is_error: false,
+      duration_ms: 1,
+      num_turns: 1,
+      session_id: 's',
+      ...(uuids ? { user_message_uuids: uuids } : {}),
+    });
+    const setup = (ids: string[]) => {
+      const runner = new ClaudeRunner({ bin: 'claude', cwd: '/tmp' });
+      const outstanding = Reflect.get(runner, 'outstanding') as Set<string>;
+      for (const id of ids) outstanding.add(id);
+      const ends: Array<boolean | undefined> = [];
+      runner.on('end', (f) => ends.push(f.turnComplete));
+      const handle = (msg: unknown) => Reflect.apply(Reflect.get(runner, 'handleMessage'), runner, [msg]);
+      return { runner, outstanding, ends, handle };
+    };
+
+    it('completes the turn once when the injected message is folded into it', () => {
+      const { outstanding, ends, handle } = setup(['a', 'b']);
+      handle(result(['a', 'b']));
+      expect(ends).toEqual([true]);
+      expect(outstanding.size).toBe(0);
+    });
+
+    it('keeps the turn open while an injected message waits for its own result', () => {
+      const { outstanding, ends, handle } = setup(['a', 'b']);
+      handle(result(['a']));
+      expect(ends).toEqual([false]);
+      expect(outstanding.has('b')).toBe(true);
+      handle(result(['b']));
+      expect(ends).toEqual([false, true]);
+    });
+
+    it('treats a result without user_message_uuids as answering everything (older CLI)', () => {
+      const { ends, handle } = setup(['a', 'b']);
+      handle(result());
+      expect(ends).toEqual([true]);
+    });
+
+    it('interrupt cancels injected messages and closes a turn left open by a partial result', async () => {
+      const { runner, outstanding, ends, handle } = setup(['a', 'b']);
+      handle(result(['a']));
+      const cancelled: string[] = [];
+      Reflect.set(runner, 'started', true);
+      Reflect.set(runner, 'q', {
+        interrupt: async () => undefined,
+        cancelAsyncMessage: async (id: string) => {
+          cancelled.push(id);
+          return id === 'b';
+        },
+      });
+      await expect(runner.interrupt()).resolves.toEqual({ interrupted: true, cancelled: ['b'] });
+      expect(cancelled).toEqual(['b']);
+      expect(outstanding.size).toBe(0);
+      expect(ends).toEqual([false, true]);
+    });
+
+    it('closes the turn on the interrupted result even if injected messages remain', async () => {
+      const { runner, ends, handle } = setup(['a', 'b']);
+      Reflect.set(runner, 'started', true);
+      Reflect.set(runner, 'q', {
+        interrupt: async () => handle(result([], 'error_during_execution')),
+        cancelAsyncMessage: async () => true,
+      });
+      await expect(runner.interrupt()).resolves.toEqual({ interrupted: true, cancelled: ['a', 'b'] });
+      expect(ends).toEqual([true]);
+    });
+  });
 });

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { isAbsolute } from 'node:path';
 import {
@@ -73,8 +74,15 @@ export class ClaudeRunner extends EventEmitter {
   private cwdSnapshot: string | null = null;
   private started = false;
   private finished = false;
-  /** A turn is in flight: set by send(), cleared on the turn's result. */
-  private busy = false;
+  /**
+   * uuids of user messages sent to the process that no result has answered yet.
+   * A turn is in flight while this is non-empty.
+   */
+  private outstanding = new Set<string>();
+  /** interrupt() 이후 첫 result는 중단된 턴의 결과로 보고 무조건 턴을 닫는다. */
+  private stopping = false;
+  /** 마지막으로 내보낸 미완료 result — interrupt가 남은 메시지를 취소한 뒤 턴을 닫을 때 쓴다. */
+  private lastPartialResult: ResultEvent | null = null;
   /** `total_cost_usd` is cumulative over the process lifetime; kept to derive per-turn cost. */
   private cumulativeCostUsd = 0;
   private emittedPartialDeltas = false;
@@ -100,7 +108,7 @@ export class ClaudeRunner extends EventEmitter {
   }
   /** A turn is in flight. */
   get isBusy(): boolean {
-    return this.isAlive && this.busy;
+    return this.isAlive && this.outstanding.size > 0;
   }
 
   async start(): Promise<void> {
@@ -183,16 +191,42 @@ export class ClaudeRunner extends EventEmitter {
     void this.processEvents();
   }
 
-  async send(prompt: string): Promise<void> {
+  /** Start a new turn with `prompt`. Returns the message uuid. */
+  async send(prompt: string): Promise<string> {
+    if (!this.isBusy) this.stopping = false;
+    return this.pushUserMessage(prompt);
+  }
+
+  /**
+   * Add `prompt` to the turn in flight, like typing into Claude Code while it
+   * works: the CLI folds it in at the next step, or runs it right after the
+   * turn if the turn ends first. Returns the message uuid, or null when no
+   * turn is in flight (use send()).
+   */
+  async inject(prompt: string): Promise<string | null> {
+    if (!this.isBusy || this.stopping) return null;
+    return this.pushUserMessage(prompt, 'next');
+  }
+
+  private async pushUserMessage(prompt: string, priority?: 'next'): Promise<string> {
     if (!this.started) throw new Error('runner not started');
     if (this.finished) throw new Error('runner finished');
-    this.busy = true;
+    const uuid = randomUUID();
+    this.outstanding.add(uuid);
     const msg: SDKUserMessage = {
       type: 'user',
       message: { role: 'user', content: prompt },
       parent_tool_use_id: null,
+      uuid: uuid as SDKUserMessage['uuid'],
+      ...(priority ? { priority } : {}),
     };
-    await this.pushToStream(msg);
+    try {
+      await this.pushToStream(msg);
+    } catch (err) {
+      this.outstanding.delete(uuid);
+      throw err;
+    }
+    return uuid;
   }
 
   sendPermission(decision: PermissionDecision): void {
@@ -236,15 +270,35 @@ export class ClaudeRunner extends EventEmitter {
    * prefix) alive. The SDK still emits a `result` for the interrupted turn,
    * so `end` fires as usual.
    */
-  async interrupt(): Promise<boolean> {
-    if (!this.isBusy || !this.q) return false;
+  async interrupt(): Promise<{ interrupted: boolean; cancelled: string[] }> {
+    if (!this.isBusy || !this.q) return { interrupted: false, cancelled: [] };
+    const q = this.q;
+    const ids = [...this.outstanding];
+    this.stopping = true;
     this.drainPending('Interrupted by user');
     try {
-      await this.q.interrupt();
+      await q.interrupt();
     } catch {
       // ignore — the turn may have ended in the meantime
     }
-    return true;
+    // 중단된 턴에 아직 합쳐지지 않은 메시지는 CLI 대기열로 되돌아가 다음 턴으로 실행된다.
+    // stop은 전부 멈추는 것이므로 취소한다. 이미 턴에 들어간 메시지는 취소되지 않는다(false).
+    const cancelled: string[] = [];
+    for (const id of ids) {
+      try {
+        // 0.2.141 타입 정의에는 없지만 SDK 런타임에 있는 메서드다.
+        const cancel = (q as unknown as { cancelAsyncMessage?: (uuid: string) => Promise<boolean> }).cancelAsyncMessage;
+        if (cancel && (await cancel.call(q, id))) cancelled.push(id);
+      } catch {
+        // ignore — unsupported or already gone
+      }
+    }
+    this.outstanding.clear();
+    // 중단 결과가 이미 미완료로 나갔다면, 남은 메시지가 없어졌으므로 여기서 턴을 닫는다.
+    if (this.stopping && this.lastPartialResult) {
+      this.finishResult(this.lastPartialResult);
+    }
+    return { interrupted: true, cancelled };
   }
 
   /** Switch model in the live process; takes effect on the next API call. */
@@ -326,6 +380,39 @@ export class ClaudeRunner extends EventEmitter {
       this.finished = true;
       this.emit('exit', 0, null);
     }
+  }
+
+  /**
+   * One result may answer several messages (an injected message folded into
+   * the turn) or only some of them (the injected one runs as its own turn
+   * afterwards). The turn is complete only once every sent message is answered.
+   */
+  private handleResult(result: ResultEvent): void {
+    if (this.stopping) {
+      // 중단된 턴의 결과. 남은 메시지는 interrupt()가 취소하므로 여기서 턴을 닫는다.
+      this.outstanding.clear();
+      this.finishResult(result);
+      return;
+    }
+    const answered = result.user_message_uuids;
+    if (Array.isArray(answered)) {
+      for (const id of answered) this.outstanding.delete(id);
+    } else {
+      // 구버전 CLI: 어떤 메시지에 대한 result인지 모른다. 한 번에 전부 답한 것으로 본다.
+      this.outstanding.clear();
+    }
+    if (this.outstanding.size > 0) {
+      this.lastPartialResult = result;
+      this.emit('end', { ...result, turnComplete: false });
+      return;
+    }
+    this.finishResult(result);
+  }
+
+  private finishResult(result: ResultEvent): void {
+    this.stopping = false;
+    this.lastPartialResult = null;
+    this.emit('end', { ...result, turnComplete: true });
   }
 
   private handleMessage(msg: SDKMessage): void {
@@ -453,6 +540,7 @@ export class ClaudeRunner extends EventEmitter {
           result?: string;
           session_id: string;
           total_cost_usd?: number;
+          user_message_uuids?: string[];
           usage?: {
             input_tokens?: number;
             output_tokens?: number;
@@ -482,9 +570,9 @@ export class ClaudeRunner extends EventEmitter {
           session_id: r.session_id,
           total_cost_usd: turnCostUsd,
           usage: r.usage,
+          user_message_uuids: r.user_message_uuids,
         };
-        this.busy = false;
-        this.emit('end', final);
+        this.handleResult(final);
         return;
       }
       default: {

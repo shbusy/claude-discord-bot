@@ -11,6 +11,8 @@ class FakeRunner extends EventEmitter {
   alive = false;
   busy = false;
   sent: string[] = [];
+  injectedPrompts: string[] = [];
+  outstanding: string[] = [];
   model: string | null = null;
   closed = false;
 
@@ -28,14 +30,30 @@ class FakeRunner extends EventEmitter {
     this.alive = true;
     this.emit('init', { session_id: 'sess-1', cwd: '', model: '' });
   }
-  async send(prompt: string): Promise<void> {
+  async send(prompt: string): Promise<string> {
     this.busy = true;
     this.sent.push(prompt);
+    const id = `u${this.sent.length}`;
+    this.outstanding = [id];
+    return id;
   }
-  async interrupt(): Promise<boolean> {
-    if (!this.isBusy) return false;
+  async inject(prompt: string): Promise<string | null> {
+    if (!this.isBusy) return null;
+    this.injectedPrompts.push(prompt);
+    const id = `i${this.injectedPrompts.length}`;
+    this.outstanding.push(id);
+    return id;
+  }
+  async interrupt(): Promise<{ interrupted: boolean; cancelled: string[] }> {
+    if (!this.isBusy) return { interrupted: false, cancelled: [] };
+    const cancelled = this.outstanding.filter((id) => id.startsWith('i'));
     this.finishTurn('error_during_execution');
-    return true;
+    return { interrupted: true, cancelled };
+  }
+  /** Result answering only some messages; the turn stays open. */
+  partialResult(answered: string[]): void {
+    this.outstanding = this.outstanding.filter((id) => !answered.includes(id));
+    this.emit('end', { type: 'result', subtype: 'success', is_error: false, duration_ms: 0, num_turns: 1, session_id: 'sess-1', user_message_uuids: answered, turnComplete: false });
   }
   async setModel(model: string): Promise<void> {
     this.model = model;
@@ -47,7 +65,8 @@ class FakeRunner extends EventEmitter {
   }
   finishTurn(subtype = 'success'): void {
     this.busy = false;
-    this.emit('end', { type: 'result', subtype, is_error: false, duration_ms: 0, num_turns: 1, session_id: 'sess-1' });
+    this.outstanding = [];
+    this.emit('end', { type: 'result', subtype, is_error: false, duration_ms: 0, num_turns: 1, session_id: 'sess-1', turnComplete: true });
   }
   crash(): void {
     this.alive = false;
@@ -174,6 +193,53 @@ describe('SessionManager persistent runner', () => {
     await expect(p2).resolves.toBe(true);
     expect(second.texts).toEqual(['b']);
     expect(first.texts).toEqual([]);
+  });
+
+  it('injects a message into the turn in flight and streams its output to the same turn', async () => {
+    const sessions = new SessionManager({ config: makeConfig(), log });
+    const cb = callbacks();
+    const partials: unknown[] = [];
+    cb.onPartialEnd = (r) => partials.push(r);
+    const p = sessions.send('ch', 'one', cb);
+    await tick();
+    const runner = FakeRunner.instances[0]!;
+
+    await expect(sessions.inject('ch', 'also this')).resolves.toBe(true);
+    expect(runner.injectedPrompts).toEqual(['also this']);
+    expect(runner.sent).toEqual(['one']);
+
+    // 끼워 넣은 메시지가 별도 턴으로 이어지는 경우: 턴은 열린 채 같은 콜백으로 출력
+    runner.emit('text', 'a');
+    runner.partialResult(['u1']);
+    expect(partials).toHaveLength(1);
+    expect(cb.ended).toBe(0);
+    expect(sessions.hasActiveRunner('ch')).toBe(true);
+    runner.emit('text', 'b');
+    runner.finishTurn();
+    await p;
+    expect(cb.texts).toEqual(['a', 'b']);
+    expect(cb.ended).toBe(1);
+  });
+
+  it('inject returns false when no turn is in flight', async () => {
+    const sessions = new SessionManager({ config: makeConfig(), log });
+    await expect(sessions.inject('ch', 'x')).resolves.toBe(false);
+    const p = sessions.send('ch', 'one', callbacks());
+    await tick();
+    FakeRunner.instances[0]!.finishTurn();
+    await p;
+    await expect(sessions.inject('ch', 'x')).resolves.toBe(false);
+  });
+
+  it('stop cancels injected messages and reports them', async () => {
+    const sessions = new SessionManager({ config: makeConfig(), log });
+    const p = sessions.send('ch', 'one', callbacks());
+    await tick();
+    let cancelled = 0;
+    await sessions.inject('ch', 'two', () => cancelled++);
+    await expect(sessions.stop('ch')).resolves.toEqual({ interrupted: true, dropped: 1 });
+    await p;
+    expect(cancelled).toBe(1);
   });
 
   it('stop drops queued messages without running them', async () => {

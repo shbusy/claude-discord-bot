@@ -27,6 +27,8 @@ export interface ChannelSession {
   activeTurn: ActiveTurn | null;
   /** /cdb stop 시 증가한다. 증가 전에 대기열에 들어간 메시지는 실행하지 않고 버린다. */
   cancelGen: number;
+  /** 진행 중인 턴에 끼워 넣은 메시지 uuid → stop으로 취소됐을 때 알릴 콜백. */
+  injected: Map<string, () => void>;
 }
 
 /** stop 결과 — 진행 중 턴 중단 여부와 버린 대기 메시지 수. */
@@ -60,6 +62,11 @@ export interface SendCallbacks {
   onPermission?: (req: PermissionRequestEvent) => Promise<PermissionDecision>;
   onAskUserQuestion?: (req: AskUserQuestionEvent) => Promise<AskUserQuestionAnswer>;
   onTurnStart?: (info: TurnStartInfo) => void;
+  /**
+   * A result arrived but injected messages still wait for their own turn; the
+   * turn stays open and their output keeps streaming into the same callbacks.
+   */
+  onPartialEnd?: (result: FinalResult) => void;
 }
 
 export interface SessionManagerDeps {
@@ -143,6 +150,7 @@ export class SessionManager {
       idleTimer: null,
       activeTurn: null,
       cancelGen: 0,
+      injected: new Map(),
     });
     this.deps.log.info({ channelId, sessionId: meta.sessionId }, '토픽에서 세션 복원');
     return true;
@@ -184,6 +192,7 @@ export class SessionManager {
       idleTimer: null,
       activeTurn: null,
       cancelGen: existing?.cancelGen ?? 0,
+      injected: new Map(),
     };
     this.sessions.set(channelId, session);
     return session;
@@ -221,6 +230,7 @@ export class SessionManager {
       idleTimer: null,
       activeTurn: null,
       cancelGen: existing?.cancelGen ?? 0,
+      injected: new Map(),
     };
     this.sessions.set(channelId, session);
     return session;
@@ -289,15 +299,40 @@ export class SessionManager {
   }
 
   /**
+   * Add a prompt to the turn in flight (Claude Code-style mid-turn input).
+   * Output keeps streaming into the in-flight turn's callbacks.
+   * Returns false when there is no turn to join — fall back to send().
+   */
+  async inject(channelId: string, prompt: string, onCancelled?: () => void): Promise<boolean> {
+    const s = this.sessions.get(channelId);
+    const runner = s?.runner;
+    if (!s?.activeTurn || !runner?.isBusy) return false;
+    try {
+      const uuid = await runner.inject(prompt);
+      if (!uuid) return false;
+      s.injected.set(uuid, onCancelled ?? (() => undefined));
+      return true;
+    } catch (err) {
+      this.deps.log.warn({ err, channelId }, '메시지 끼워넣기 실패 — 대기열로 전달');
+      return false;
+    }
+  }
+
+  /**
    * Interrupt the in-flight turn and drop queued messages. The process stays
    * alive so the next message continues the same conversation with a warm cache.
    */
   async stop(channelId: string): Promise<StopResult> {
     const session = this.sessions.get(channelId);
     if (!session) return { interrupted: false, dropped: 0 };
-    const dropped = session.queue.size;
+    let dropped = session.queue.size;
     session.cancelGen++;
-    const interrupted = session.runner ? await session.runner.interrupt() : false;
+    if (!session.runner) return { interrupted: false, dropped };
+    // 중단된 턴의 결과가 interrupt() 도중에 와서 목록을 비울 수 있으므로 미리 복사한다.
+    const injected = new Map(session.injected);
+    const { interrupted, cancelled } = await session.runner.interrupt();
+    for (const id of cancelled) injected.get(id)?.();
+    dropped += cancelled.length;
     return { interrupted, dropped };
   }
 
@@ -450,6 +485,15 @@ export class SessionManager {
     runner.on('end', (result) => {
       const session = this.sessions.get(channelId);
       if (!session || session.runner !== runner) return;
+      this.deps.log.info(
+        { channelId, subtype: result.subtype, userMessageUuids: result.user_message_uuids, turnComplete: result.turnComplete },
+        'turn result',
+      );
+      if (result.turnComplete === false) {
+        turn()?.onPartialEnd?.(result);
+        return;
+      }
+      session.injected.clear();
       this.finishTurn(session, (cb) => cb.onEnd(result));
       this.startIdleTimer(channelId);
     });
@@ -457,6 +501,7 @@ export class SessionManager {
       const session = this.sessions.get(channelId);
       if (!session || session.runner !== runner) return;
       session.runner = null;
+      session.injected.clear();
       // 턴 도중 프로세스가 죽으면 result가 오지 않는다. UI가 멈춰 있지 않도록 턴을 닫는다.
       this.finishTurn(session, (cb) => {
         cb.onError(new Error('Claude 프로세스가 응답 도중 종료되었습니다.'));

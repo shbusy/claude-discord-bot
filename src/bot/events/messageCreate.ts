@@ -44,6 +44,17 @@ async function onMessage(msg: Message, ctx: AppContext): Promise<void> {
     const topic = (msg.channel as TextChannel).topic;
     ctx.sessions.restoreFromTopic(msg.channelId, topic);
   }
+  // 진행 중인 턴이 있으면 Claude Code처럼 그 턴에 끼워 넣는다. 답변은 진행 중인 응답 메시지에 이어서 나온다.
+  if (ctx.sessions.hasActiveRunner(msg.channelId)) {
+    const injected = await ctx.sessions.inject(msg.channelId, prompt, () => {
+      void removeOwnReaction(msg, '📥').then(() => msg.react('🚫')).catch(() => {});
+    });
+    if (injected) {
+      await msg.react('📥').catch(() => {});
+      return;
+    }
+  }
+
   const session = ctx.sessions.get(msg.channelId);
   const isGuildText = msg.channel.type === ChannelType.GuildText;
   const threadRouter = isGuildText ? new ThreadRouter(msg.channel as TextChannel) : null;
@@ -64,7 +75,7 @@ async function onMessage(msg: Message, ctx: AppContext): Promise<void> {
   let lastRateLimit: unknown = null;
   const permState: PermissionState = { lastMsg: null };
 
-  // 진행 중인 턴이 있으면 거절하지 않고 대기열에 넣는다. 앞 턴이 끝나면 자동으로 전달된다.
+  // 끼워 넣을 수 없는 상태(프로세스 기동 중 등)면 대기열에 넣는다. 앞 턴이 끝나면 자동으로 전달된다.
   const queued = ctx.sessions.hasActiveRunner(msg.channelId);
   if (queued) await msg.react('⏳').catch(() => {});
 
@@ -95,6 +106,8 @@ async function onMessage(msg: Message, ctx: AppContext): Promise<void> {
       }
       if (b.isError) stream.setTool('tool error');
     },
+    // 끼워 넣은 메시지가 별도 턴으로 이어지는 경우 — 같은 응답에 문단을 나눠 이어 붙인다.
+    onPartialEnd: () => stream.appendText('\n\n'),
     onTurnStart: (info) => {
       tracker.setTurnStart(info);
       if (queued) void removeOwnReaction(msg, '⏳');
